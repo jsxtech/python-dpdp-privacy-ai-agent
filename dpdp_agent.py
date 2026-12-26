@@ -429,6 +429,14 @@ class DPDPAgent:
                     return True
             return False
 
+    @staticmethod
+    def _expiration(start: datetime, days: int, field: str) -> datetime:
+        if isinstance(days, bool) or not isinstance(days, int) or days <= 0:
+            raise ValueError(f"{field} must be a positive integer")
+        if days > (datetime.max - start).days:
+            raise ValueError(f"{field} exceeds the supported date range")
+        return start + timedelta(days=days)
+
     def grant_consent(self, user_id: str, purpose: str, duration_days: Optional[int] = None):
         """Grant user consent for data processing"""
         try:
@@ -438,25 +446,22 @@ class DPDPAgent:
             if len(user_id) > 255 or len(purpose) > 255:
                 raise ValueError("user_id and purpose must be <= 255 characters")
 
-            if duration_days is not None:
-                if isinstance(duration_days, bool) or not isinstance(duration_days, int) or duration_days <= 0:
-                    raise ValueError("duration_days must be a positive integer")
-
             with self._lock:
-                if user_id not in self.consents:
-                    self.consents[user_id] = []
+                now = datetime.now()
+                expires = None
+                if duration_days is not None:
+                    expires = self._expiration(now, duration_days, "duration_days")
 
-                # Check for duplicate
-                for c in self.consents[user_id]:
-                    if c.purpose == purpose and c.status == ConsentStatus.GRANTED:
-                        logger.warning("Consent already exists for user %s, purpose: %s",
-                                       self._sanitize_for_log(user_id),
-                                       self._sanitize_for_log(purpose))
-                        return
+                # A previous grant may have expired since the last consent check.
+                if self.check_consent(user_id, purpose):
+                    logger.warning("Consent already exists for user %s, purpose: %s",
+                                   self._sanitize_for_log(user_id),
+                                   self._sanitize_for_log(purpose))
+                    return
 
-                expires = datetime.now() + timedelta(days=duration_days) if duration_days else None
+                self.consents.setdefault(user_id, [])
                 self.consents[user_id].append(
-                    ConsentRecord(user_id, purpose, ConsentStatus.GRANTED, datetime.now(), expires)
+                    ConsentRecord(user_id, purpose, ConsentStatus.GRANTED, now, expires)
                 )
                 self._log_action(user_id, "consent_granted", "N/A", f"Purpose: {purpose}")
                 self._save_state()
@@ -525,8 +530,8 @@ class DPDPAgent:
 
             if retention_days is None:
                 retention_days = self.default_retention_days
-            elif isinstance(retention_days, bool) or not isinstance(retention_days, int) or retention_days <= 0:
-                raise ValueError("retention_days must be a positive integer")
+            created_at = datetime.now()
+            self._expiration(created_at, retention_days, "retention_days")
 
             if purpose is not None:
                 purpose = self._validate_str(purpose, "purpose")
@@ -558,7 +563,7 @@ class DPDPAgent:
             with self._lock:
                 if user_id not in self.data_store:
                     self.data_store[user_id] = []
-                item = DataItem(encrypted_content, category, user_id, datetime.now(), retention_days)
+                item = DataItem(encrypted_content, category, user_id, created_at, retention_days)
                 self.data_store[user_id].append(item)
                 self._log_action(user_id, "data_stored", category.value, "success")
                 self._save_state()
@@ -603,7 +608,12 @@ class DPDPAgent:
                     items = self.data_store[user_id]
                     remaining = []
                     for item in items:
-                        if now > item.created_at + timedelta(days=item.retention_days):
+                        # Legacy records can exceed timedelta's range. Compare
+                        # elapsed time without constructing an expiration date.
+                        age = now - item.created_at
+                        if age.days > item.retention_days or (
+                            age.days == item.retention_days and (age.seconds or age.microseconds)
+                        ):
                             deleted += 1
                         else:
                             remaining.append(item)

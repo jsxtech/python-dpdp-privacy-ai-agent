@@ -291,3 +291,34 @@ def test_audit_logs_trimmed_to_max(agent):
 
 def test_sanitize_for_log():
     assert DPDPAgent._sanitize_for_log("a\nb\rc\td") == "a\\nb\\rc\\td"
+
+
+def test_renew_expired_consent_without_prior_check(agent):
+    agent.grant_consent("u1", "marketing", duration_days=1)
+    old = agent.consents["u1"][0]
+    old.expires_at = datetime.now() - timedelta(days=1)
+    # Renewal must work even when no intervening read has marked expiry.
+    agent.grant_consent("u1", "marketing", duration_days=30)
+    assert agent.check_consent("u1", "marketing")
+    assert old.status == ConsentStatus.REVOKED
+    assert len(agent.consents["u1"]) == 2
+
+
+@pytest.mark.parametrize("days", [4_000_000, 10**20])
+def test_reject_unrepresentable_expiration_before_mutation(agent, days):
+    with pytest.raises(ValueError, match="duration_days"):
+        agent.grant_consent("u1", "marketing", duration_days=days)
+    with pytest.raises(ValueError, match="retention_days"):
+        agent.store_data("u1", "hello", retention_days=days)
+    assert "u1" not in agent.consents
+    assert "u1" not in agent.data_store
+
+
+def test_legacy_oversized_retention_does_not_block_cleanup(agent):
+    agent.store_data("u1", "hello")
+    agent.data_store["u1"][0].retention_days = 10**20
+    agent.store_data("u2", "goodbye", retention_days=1)
+    agent.data_store["u2"][0].created_at -= timedelta(days=2)
+    assert agent.delete_expired_data() == 1
+    assert "u2" not in agent.data_store
+    assert "u1" in agent.data_store
